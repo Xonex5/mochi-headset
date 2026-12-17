@@ -11,7 +11,7 @@ doesn't report its battery to the kernel.
   each headset with a battery as `devices`, the same fields the battery
   module publishes for its devices. A headset that is off is left out.
 - `qml/overrides/battery/Card.qml` replaces the battery module's card. It is
-  the builtin `Card.qml` from Mochi 0.4.5, with the headsets from
+  the builtin `Card.qml` from Mochi 0.4.8, with the headsets from
   `Daemon.state("headset")` added after UPower's devices. A headset UPower
   already lists under the same name is not added twice.
 - When the headset drops to `low` (15% by default), the island shows a notice
@@ -48,4 +48,7 @@ Settings go in `[module.headset]`, see `settings.toml`.
 The card override is a copy of the builtin `Card.qml`. After a Mochi update,
 compare it with the new `modules/battery/qml/Card.qml` and carry the
 headset lines (the `devices` property and its two uses) over if the builtin
-changed. Bump the `mochi-sdk` tag in `Cargo.toml` to the installed release.
+changed. `Cargo.toml` builds against the SDK of Mochi 0.4.8
+(`mochi-sdk`, tag `v0.4.8` of DavidutzDev/mochi): bump the tag to the
+installed release, then run `cargo update -p mochi-sdk`, since the build
+uses `--locked`.
