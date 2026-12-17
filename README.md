@@ -9,7 +9,9 @@ doesn't report its battery to the kernel.
 
 - The backend runs `headsetcontrol -b -o json` every 30 seconds and publishes
   each headset with a battery as `devices`, the same fields the battery
-  module publishes for its devices. A headset that is off is left out.
+  module publishes for its devices. A headset that is off is left out. A
+  reading that fails, from a timeout or a HID error, keeps the last level, up
+  to two failures in a row.
 - `qml/overrides/battery/Card.qml` replaces the battery module's card. It is
   the builtin `Card.qml` from Mochi 0.4.8, with the headsets from
   `Daemon.state("headset")` added after UPower's devices. A headset UPower

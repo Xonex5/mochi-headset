@@ -7,7 +7,7 @@
 //! card, under the mouse. A headset dropping to `low` shows a notice once,
 //! and again only after it charges.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +24,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// How far over `low` a headset climbs before it can be low again, as the
 /// battery module does for its devices.
 const RECOVERED: u32 = 5;
+/// How many failed readings in a row a headset keeps its last level
+/// through, before it leaves the card.
+const KEPT_THROUGH: u32 = 2;
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -78,6 +81,7 @@ async fn run(mut ctx: ModuleCtx) -> Result<(), mochi_sdk::Error> {
     tokio::spawn(poll(sender, interval, refresh.clone()));
 
     let mut headsets: Vec<Headset> = Vec::new();
+    let mut hold = Hold::default();
     let mut warnings = Warnings::default();
     // The devices the battery module lists from UPower, by lowercased name.
     // It sends its own notice for those.
@@ -100,7 +104,11 @@ async fn run(mut ctx: ModuleCtx) -> Result<(), mochi_sdk::Error> {
                 Some(_) => {}
             },
             Some(output) = readings.recv() => {
-                let reading = parse(&output, &headsets);
+                let reading = match output {
+                    Output::Printed(output) => parse(&output, &headsets),
+                    Output::Failed => None,
+                };
+                let reading = hold.apply(&headsets, reading);
                 for headset in warnings.apply(&reading, settings.low) {
                     if !upower.contains(&headset.name.to_lowercase()) {
                         notify(&ctx, headset);
@@ -137,9 +145,19 @@ fn handle(command: ModuleCommand, headsets: &[Headset], refresh: &Notify) {
     }
 }
 
+/// What one run of `headsetcontrol` gave.
+#[derive(Debug)]
+enum Output {
+    /// What it printed. It exits with an error when no headset is plugged
+    /// in, and prints the JSON all the same.
+    Printed(Vec<u8>),
+    /// It couldn't run, or gave no answer in time.
+    Failed,
+}
+
 /// Runs `headsetcontrol` every `interval`, or at once when asked, and sends
 /// what it printed until nobody listens.
-async fn poll(sender: mpsc::UnboundedSender<Vec<u8>>, interval: Duration, refresh: Arc<Notify>) {
+async fn poll(sender: mpsc::UnboundedSender<Output>, interval: Duration, refresh: Arc<Notify>) {
     loop {
         if sender.send(read().await).is_err() {
             return;
@@ -151,9 +169,8 @@ async fn poll(sender: mpsc::UnboundedSender<Vec<u8>>, interval: Duration, refres
     }
 }
 
-/// Runs `headsetcontrol -b -o json`. No program, an error or no answer in
-/// time all mean no headset.
-async fn read() -> Vec<u8> {
+/// Runs `headsetcontrol -b -o json`.
+async fn read() -> Output {
     let child = Command::new("headsetcontrol")
         .args(["-b", "-o", "json"])
         .stdin(Stdio::null())
@@ -161,68 +178,123 @@ async fn read() -> Vec<u8> {
         .kill_on_drop(true)
         .output();
     match tokio::time::timeout(TIMEOUT, child).await {
-        // It exits with an error when no headset is plugged in, and prints
-        // the JSON all the same.
-        Ok(Ok(output)) => output.stdout,
+        Ok(Ok(output)) => Output::Printed(output.stdout),
         Ok(Err(error)) => {
             eprintln!("headsetcontrol: {error}");
-            Vec::new()
+            Output::Failed
         }
         Err(_) => {
             eprintln!("headsetcontrol gave no answer in {} s", TIMEOUT.as_secs());
-            Vec::new()
+            Output::Failed
         }
     }
 }
 
-/// The headsets with a battery in `headsetcontrol`'s JSON. A headset that's
-/// off reports `BATTERY_UNAVAILABLE`, and is left out. Some headsets report
-/// a negative level while charging: they keep their level from `previous`,
-/// or are left out until a reading has one.
-fn parse(output: &[u8], previous: &[Headset]) -> Vec<Headset> {
-    let Ok(json) = serde_json::from_slice::<Value>(output) else {
-        return Vec::new();
-    };
-    let Some(devices) = json["devices"].as_array() else {
-        return Vec::new();
-    };
-    let mut headsets: Vec<Headset> = devices
-        .iter()
-        .filter(|device| device["status"] == "success")
-        .filter_map(|device| {
-            let battery = &device["battery"];
-            let charging = match battery["status"].as_str()? {
-                "BATTERY_AVAILABLE" => false,
-                "BATTERY_CHARGING" => true,
-                _ => return None,
+/// What one reading of `headsetcontrol` says about the headsets.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Reading {
+    /// The headsets it read a battery from.
+    headsets: Vec<Headset>,
+    /// The headsets it found but couldn't read, by id: a HID error, a
+    /// timeout, or a status this plugin doesn't know.
+    failed: Vec<String>,
+}
+
+/// The headsets in `headsetcontrol`'s JSON, or `None` when it printed none.
+/// A headset that's off reports `BATTERY_UNAVAILABLE`, and is left out.
+/// Some headsets report a negative level while charging: they keep their
+/// level from `previous`, or are left out until a reading has one.
+fn parse(output: &[u8], previous: &[Headset]) -> Option<Reading> {
+    let json = serde_json::from_slice::<Value>(output).ok()?;
+    let devices = json["devices"].as_array()?;
+    let mut reading = Reading::default();
+    for device in devices {
+        let text = |key: &str| device[key].as_str().unwrap_or_default().trim().to_owned();
+        let id = format!(
+            "headsetcontrol:{}:{}",
+            text("id_vendor"),
+            text("id_product")
+        );
+        let battery = &device["battery"];
+        let charging = match (device["status"].as_str(), battery["status"].as_str()) {
+            (_, Some("BATTERY_UNAVAILABLE")) => continue,
+            (Some("success"), Some("BATTERY_AVAILABLE")) => false,
+            (Some("success"), Some("BATTERY_CHARGING")) => true,
+            _ => {
+                reading.failed.push(id);
+                continue;
+            }
+        };
+        let level = match battery["level"].as_f64() {
+            Some(level) if level >= 0.0 => level.min(100.0).round() as u32,
+            Some(_) => match previous.iter().find(|headset| headset.id == id) {
+                Some(headset) => headset.level,
+                None => continue,
+            },
+            None => {
+                reading.failed.push(id);
+                continue;
+            }
+        };
+        let name = [text("product"), text("device")]
+            .into_iter()
+            .find(|name| !name.is_empty())
+            .unwrap_or_else(|| "Headset".to_owned());
+        reading.headsets.push(Headset {
+            id,
+            name,
+            level,
+            charging,
+            minutes_left: battery["time_to_empty_min"]
+                .as_u64()
+                .filter(|minutes| *minutes > 0),
+        });
+    }
+    Some(reading)
+}
+
+/// Keeps a headset's last level through up to `KEPT_THROUGH` failed
+/// readings in a row, so a timeout or a HID error doesn't take it off the
+/// card for a whole interval.
+#[derive(Debug, Default)]
+struct Hold {
+    /// Failed readings in a row, by headset id.
+    failures: HashMap<String, u32>,
+}
+
+impl Hold {
+    /// The headsets to show after `reading`, given those shown now.
+    /// `None` is a run that failed as a whole: every headset failed.
+    fn apply(&mut self, previous: &[Headset], reading: Option<Reading>) -> Vec<Headset> {
+        let Reading {
+            mut headsets,
+            failed,
+        } = reading.unwrap_or_else(|| Reading {
+            headsets: Vec::new(),
+            failed: previous.iter().map(|headset| headset.id.clone()).collect(),
+        });
+        for headset in &headsets {
+            self.failures.remove(&headset.id);
+        }
+        for id in failed {
+            if headsets.iter().any(|headset| headset.id == id) {
+                continue;
+            }
+            let Some(last) = previous.iter().find(|headset| headset.id == id) else {
+                continue;
             };
-            let text = |key: &str| device[key].as_str().unwrap_or_default().trim().to_owned();
-            let id = format!(
-                "headsetcontrol:{}:{}",
-                text("id_vendor"),
-                text("id_product")
-            );
-            let level = match battery["level"].as_f64()? {
-                level if level >= 0.0 => level.min(100.0).round() as u32,
-                _ => previous.iter().find(|headset| headset.id == id)?.level,
-            };
-            let name = [text("product"), text("device")]
-                .into_iter()
-                .find(|name| !name.is_empty())
-                .unwrap_or_else(|| "Headset".to_owned());
-            Some(Headset {
-                id,
-                name,
-                level,
-                charging,
-                minutes_left: battery["time_to_empty_min"]
-                    .as_u64()
-                    .filter(|minutes| *minutes > 0),
-            })
-        })
-        .collect();
-    headsets.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
-    headsets
+            let failures = self.failures.entry(id).or_default();
+            *failures += 1;
+            if *failures <= KEPT_THROUGH {
+                headsets.push(last.clone());
+            }
+        }
+        // A headset that left the card starts over when it comes back.
+        self.failures
+            .retain(|id, _| headsets.iter().any(|headset| &headset.id == id));
+        headsets.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+        headsets
+    }
 }
 
 /// The plugin's state: its headsets, each shaped like an entry of the
@@ -354,9 +426,14 @@ mod tests {
         }
     }
 
+    /// The headsets in `output`, as `parse` reads them with nothing before.
+    fn read(output: &str, previous: &[Headset]) -> Vec<Headset> {
+        Hold::default().apply(previous, parse(output.as_bytes(), previous))
+    }
+
     #[test]
     fn reads_the_pro_x() {
-        let headsets = parse(PRO_X.as_bytes(), &[]);
+        let headsets = read(PRO_X, &[]);
         assert_eq!(
             headsets,
             vec![Headset {
@@ -380,18 +457,46 @@ mod tests {
     #[test]
     fn leaves_out_a_headset_that_is_off() {
         let off = PRO_X.replace("BATTERY_AVAILABLE", "BATTERY_UNAVAILABLE");
-        assert!(parse(off.as_bytes(), &[]).is_empty());
-        assert!(parse(b"", &[]).is_empty());
-        assert!(parse(br#"{"devices": []}"#, &[]).is_empty());
+        let before = read(PRO_X, &[]);
+        assert!(read(&off, &before).is_empty());
+        assert!(read("", &[]).is_empty());
+        assert!(read(r#"{"devices": []}"#, &before).is_empty());
         let charging = PRO_X.replace("BATTERY_AVAILABLE", "BATTERY_CHARGING");
-        assert!(parse(charging.as_bytes(), &[])[0].charging);
+        assert!(read(&charging, &[])[0].charging);
         // A negative level while charging keeps the last one, or waits.
         let unknown = charging.replace("\"level\": 26", "\"level\": -1");
-        assert!(parse(unknown.as_bytes(), &[]).is_empty());
-        let before = parse(PRO_X.as_bytes(), &[]);
-        let now = parse(unknown.as_bytes(), &before);
+        assert!(read(&unknown, &[]).is_empty());
+        let now = read(&unknown, &before);
         assert_eq!(now[0].level, 26);
         assert!(now[0].charging);
+    }
+
+    #[test]
+    fn keeps_the_level_through_two_failed_readings() {
+        let hid_error = PRO_X
+            .replace("\"success\"", "\"partial\"")
+            .replace("BATTERY_AVAILABLE", "BATTERY_HIDERROR");
+        let off = PRO_X.replace("BATTERY_AVAILABLE", "BATTERY_UNAVAILABLE");
+        for failed in [None, parse(hid_error.as_bytes(), &[])] {
+            let mut hold = Hold::default();
+            let read = parse(PRO_X.as_bytes(), &[]);
+            let shown = hold.apply(&[], read);
+            assert_eq!(shown.len(), 1);
+            // Two failures keep it, the third takes it off the card.
+            let once = hold.apply(&shown, failed.clone());
+            assert_eq!(once, shown);
+            let twice = hold.apply(&once, failed.clone());
+            assert_eq!(twice, shown);
+            assert!(hold.apply(&twice, failed.clone()).is_empty());
+            // A good reading starts the count over.
+            let back = hold.apply(&[], parse(PRO_X.as_bytes(), &[]));
+            assert_eq!(hold.apply(&back, failed.clone()), shown);
+            let again = hold.apply(&back, parse(PRO_X.as_bytes(), &back));
+            assert_eq!(hold.apply(&again, failed.clone()), shown);
+            assert_eq!(hold.apply(&again, failed.clone()), shown);
+            // A headset turned off leaves at once.
+            assert!(hold.apply(&again, parse(off.as_bytes(), &again)).is_empty());
+        }
     }
 
     #[test]
