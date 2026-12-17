@@ -430,10 +430,11 @@ impl Warnings {
 }
 
 /// A short notice on the island, as the battery module shows for a mouse.
+/// Its key is the headset's own, so two headsets low at once both show.
 fn notify(ctx: &ModuleCtx, headset: &Headset) {
     ctx.present(
         ActivitySpec::new("Notice")
-            .key("low")
+            .key(format!("low:{}", headset.id))
             .priority(Priority::HIGH)
             .passive()
             .fleeting()
