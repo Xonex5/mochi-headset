@@ -27,6 +27,9 @@ const RECOVERED: u32 = 5;
 /// How many failed readings in a row a headset keeps its last level
 /// through, before it leaves the card.
 const KEPT_THROUGH: u32 = 2;
+/// How often to look again while `headsetcontrol` isn't installed or finds
+/// no headset: plugging one in is rare, and `refresh` reads at once.
+const IDLE: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -106,6 +109,7 @@ async fn run(mut ctx: ModuleCtx) -> Result<(), mochi_sdk::Error> {
             Some(output) = readings.recv() => {
                 let reading = match output {
                     Output::Printed(output) => parse(&output, &headsets),
+                    Output::Missing => Some(Reading::default()),
                     Output::Failed => None,
                 };
                 let reading = hold.apply(&headsets, reading);
@@ -151,19 +155,51 @@ enum Output {
     /// What it printed. It exits with an error when no headset is plugged
     /// in, and prints the JSON all the same.
     Printed(Vec<u8>),
+    /// It isn't installed.
+    Missing,
     /// It couldn't run, or gave no answer in time.
     Failed,
 }
 
+impl Output {
+    /// Nothing to watch: no `headsetcontrol`, or it found no headset.
+    fn idle(&self) -> bool {
+        match self {
+            Self::Missing => true,
+            Self::Printed(output) => serde_json::from_slice::<Value>(output)
+                .ok()
+                .and_then(|json| json["devices"].as_array().map(Vec::is_empty))
+                .unwrap_or(false),
+            Self::Failed => false,
+        }
+    }
+}
+
 /// Runs `headsetcontrol` every `interval`, or at once when asked, and sends
-/// what it printed until nobody listens.
+/// what it printed until nobody listens. While it isn't installed or finds
+/// no headset, it runs every `IDLE` instead.
 async fn poll(sender: mpsc::UnboundedSender<Output>, interval: Duration, refresh: Arc<Notify>) {
+    let mut missing = false;
     loop {
-        if sender.send(read().await).is_err() {
+        let output = read().await;
+        // Said once, not on every poll.
+        let was_missing = std::mem::replace(&mut missing, matches!(output, Output::Missing));
+        if missing && !was_missing {
+            eprintln!(
+                "headsetcontrol isn't installed: looking for it again every {} minutes",
+                IDLE.as_secs() / 60
+            );
+        }
+        let wait = if output.idle() {
+            interval.max(IDLE)
+        } else {
+            interval
+        };
+        if sender.send(output).is_err() {
             return;
         }
         tokio::select! {
-            () = tokio::time::sleep(interval) => {}
+            () = tokio::time::sleep(wait) => {}
             () = refresh.notified() => {}
         }
     }
@@ -179,6 +215,7 @@ async fn read() -> Output {
         .output();
     match tokio::time::timeout(TIMEOUT, child).await {
         Ok(Ok(output)) => Output::Printed(output.stdout),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Output::Missing,
         Ok(Err(error)) => {
             eprintln!("headsetcontrol: {error}");
             Output::Failed
@@ -469,6 +506,17 @@ mod tests {
         let now = read(&unknown, &before);
         assert_eq!(now[0].level, 26);
         assert!(now[0].charging);
+    }
+
+    #[test]
+    fn idles_without_headsetcontrol_or_a_headset() {
+        assert!(Output::Missing.idle());
+        assert!(Output::Printed(br#"{"devices": []}"#.to_vec()).idle());
+        let off = PRO_X.replace("BATTERY_AVAILABLE", "BATTERY_UNAVAILABLE");
+        assert!(!Output::Printed(off.into_bytes()).idle());
+        assert!(!Output::Printed(PRO_X.as_bytes().to_vec()).idle());
+        assert!(!Output::Printed(Vec::new()).idle());
+        assert!(!Output::Failed.idle());
     }
 
     #[test]
