@@ -9,13 +9,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::time::Duration;
 
 use mochi_sdk::{ActivitySpec, ModuleCommand, ModuleCtx, ModuleEvent, Priority, Value, json};
 use serde::Deserialize;
 use tokio::process::Command;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{mpsc, watch};
 
 /// How long a notice stays, as the battery module's.
 const NOTICE: Duration = Duration::from_millis(3000);
@@ -80,8 +79,11 @@ async fn run(mut ctx: ModuleCtx) -> Result<(), mochi_sdk::Error> {
     let interval = Duration::from_secs(settings.interval.max(5));
 
     let (sender, mut readings) = mpsc::unbounded_channel();
-    let refresh = Arc::new(Notify::new());
-    tokio::spawn(poll(sender, interval, refresh.clone()));
+    // How many times `refresh` was asked: each reading says how many it
+    // answers, and those commands get their reply once it's published.
+    let (refresh, refreshes) = watch::channel(0u64);
+    tokio::spawn(poll(sender, interval, refreshes));
+    let mut waiting: Vec<(u64, ModuleCommand)> = Vec::new();
 
     let mut headsets: Vec<Headset> = Vec::new();
     let mut hold = Hold::default();
@@ -98,15 +100,20 @@ async fn run(mut ctx: ModuleCtx) -> Result<(), mochi_sdk::Error> {
             event = ctx.next_event() => match event {
                 // mochid closed the connection: time to go.
                 None => return Ok(()),
-                Some(ModuleEvent::Command(command)) => {
-                    handle(command, &headsets, &refresh);
-                }
+                Some(ModuleEvent::Command(command)) => match command.action.as_str() {
+                    "status" => command.answer(Ok(status(&headsets))),
+                    "refresh" => {
+                        refresh.send_modify(|asked| *asked += 1);
+                        waiting.push((*refresh.borrow(), command));
+                    }
+                    _ => command.reply(Err("no such action".into())),
+                },
                 Some(ModuleEvent::State { module, state }) if module == "battery" => {
                     upower = names(&state);
                 }
                 Some(_) => {}
             },
-            Some(output) = readings.recv() => {
+            Some((answers, output)) = readings.recv() => {
                 let reading = match output {
                     Output::Printed(output) => parse(&output, &headsets),
                     Output::Missing => Some(Reading::default()),
@@ -122,6 +129,13 @@ async fn run(mut ctx: ModuleCtx) -> Result<(), mochi_sdk::Error> {
                     headsets = reading;
                     ctx.publish_state(state(&headsets, settings.low));
                 }
+                // A `refresh` asked before this reading started has its
+                // answer now, so a `status` after it prints the new level.
+                let (done, rest) = waiting.drain(..).partition(|(asked, _)| *asked <= answers);
+                waiting = rest;
+                for (_, command) in done {
+                    command.reply(Ok(()));
+                }
             }
         }
     }
@@ -136,17 +150,6 @@ fn names(state: &Value) -> HashSet<String> {
         .filter_map(|device| device["name"].as_str())
         .map(str::to_lowercase)
         .collect()
-}
-
-fn handle(command: ModuleCommand, headsets: &[Headset], refresh: &Notify) {
-    match command.action.as_str() {
-        "status" => command.answer(Ok(status(headsets))),
-        "refresh" => {
-            refresh.notify_one();
-            command.reply(Ok(()));
-        }
-        _ => command.reply(Err("no such action".into())),
-    }
 }
 
 /// What one run of `headsetcontrol` gave.
@@ -175,12 +178,19 @@ impl Output {
     }
 }
 
-/// Runs `headsetcontrol` every `interval`, or at once when asked, and sends
-/// what it printed until nobody listens. While it isn't installed or finds
-/// no headset, it runs every `IDLE` instead.
-async fn poll(sender: mpsc::UnboundedSender<Output>, interval: Duration, refresh: Arc<Notify>) {
+/// Runs `headsetcontrol` every `interval`, or at once when `refreshes`
+/// counts one more, and sends what it printed until nobody listens. Each
+/// output comes with the count of refreshes asked before it started. While
+/// `headsetcontrol` isn't installed or finds no headset, it runs every
+/// `IDLE` instead.
+async fn poll(
+    sender: mpsc::UnboundedSender<(u64, Output)>,
+    interval: Duration,
+    mut refreshes: watch::Receiver<u64>,
+) {
     let mut missing = false;
     loop {
+        let answers = *refreshes.borrow_and_update();
         let output = read().await;
         // Said once, not on every poll.
         let was_missing = std::mem::replace(&mut missing, matches!(output, Output::Missing));
@@ -195,12 +205,16 @@ async fn poll(sender: mpsc::UnboundedSender<Output>, interval: Duration, refresh
         } else {
             interval
         };
-        if sender.send(output).is_err() {
+        if sender.send((answers, output)).is_err() {
             return;
         }
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
-            () = refresh.notified() => {}
+            asked = refreshes.changed() => {
+                if asked.is_err() {
+                    return;
+                }
+            }
         }
     }
 }

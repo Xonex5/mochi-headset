@@ -43,7 +43,8 @@ doesn't report its battery to the kernel.
 ## Use
 
 - `mochi ipc headset status` prints each headset's level.
-- `mochi ipc headset refresh` reads the level now.
+- `mochi ipc headset refresh` reads the level now, and returns once the card
+  and `status` have it.
 
 Settings go in `[module.headset]`, see `settings.toml`.
 
