@@ -1,12 +1,13 @@
 # The headset's battery, from headsetcontrol, on the battery card next to the
 # mouse and the other devices UPower knows. Needs the battery module enabled:
-# the card is its own, with the headset added.
+# the card is its own, with the headset added. The headset's sidetone,
+# automatic power-off, lights and voice prompts have a control center page.
 
 [plugin]
 id = "headset"
-name = "Headset battery"
-version = "0.1.0"
-description = "A USB headset's battery from headsetcontrol, on the battery card"
+name = "Headset"
+version = "0.2.0"
+description = "A USB headset's battery on the battery card, and its sidetone and automatic power-off, through headsetcontrol"
 api = 1
 
 [backend]
@@ -30,6 +31,38 @@ description = "Print each headset's battery level"
 [[actions]]
 name = "refresh"
 description = "Read the headset's battery now, without waiting for the next poll"
+
+[[actions]]
+name = "sidetone"
+description = "Set how loud you hear your own voice, or print the last level set"
+args = [
+    { name = "level", kind = "int", description = "From 0, off, to 128", optional = true },
+    { name = "headset", description = "Which headset, by id like 046d:0aba or a part of its name; needed when several are on", optional = true, rest = true },
+]
+
+[[actions]]
+name = "auto-off"
+description = "Set after how long unused the headset turns off, or print the last time set"
+args = [
+    { name = "minutes", kind = "int", description = "From 1 to 90, or 0 for never", optional = true },
+    { name = "headset", description = "Which headset, by id like 046d:0aba or a part of its name; needed when several are on", optional = true, rest = true },
+]
+
+[[actions]]
+name = "lights"
+description = "Turn the headset's lights on or off, or print what was last set"
+args = [
+    { name = "state", kind = "bool", description = "on or off", optional = true },
+    { name = "headset", description = "Which headset, by id like 046d:0aba or a part of its name; needed when several are on", optional = true, rest = true },
+]
+
+[[actions]]
+name = "voice-prompts"
+description = "Turn the headset's voice prompts on or off, or print what was last set"
+args = [
+    { name = "state", kind = "bool", description = "on or off", optional = true },
+    { name = "headset", description = "Which headset, by id like 046d:0aba or a part of its name; needed when several are on", optional = true, rest = true },
+]
 
 [settings.interval]
 min = 5

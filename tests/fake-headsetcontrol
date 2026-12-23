@@ -1,0 +1,49 @@
+#!/bin/sh
+# Stands in for headsetcontrol in the tests, which link to it from a
+# directory of their own. It touches no USB device. In that directory:
+#   log       each run's arguments, and OVERLAP when two ran at once
+#   battery   the battery status it reports, BATTERY_AVAILABLE without it
+#   refuse    when there, settings fail with this message
+#   slow      when there, how many seconds a setting takes
+#   devices   when there, the JSON list of devices in place of the PRO X
+dir=${0%/*}
+mkdir "$dir/lock" 2>/dev/null || echo OVERLAP >> "$dir/log"
+echo "$*" >> "$dir/log"
+
+flag=
+value=
+while [ $# -gt 0 ]; do
+    case $1 in
+    -s | -i | -l | -v) flag=$1 value=$2 && shift ;;
+    -d | -o) shift ;;
+    esac
+    shift
+done
+
+battery=BATTERY_AVAILABLE
+[ -e "$dir/battery" ] && read -r battery < "$dir/battery"
+devices='[{"status": "success", "device": "Logitech G PRO Series",
+    "product": "PRO X Wireless Gaming Headset",
+    "id_vendor": "0x046d", "id_product": "0x0aba",
+    "capabilities": ["CAP_SIDETONE", "CAP_BATTERY_STATUS", "CAP_INACTIVE_TIME"],
+    "battery": {"status": "'$battery'", "level": 60}}]'
+[ -e "$dir/devices" ] && devices=$(cat "$dir/devices")
+
+actions=
+if [ -n "$flag" ]; then
+    [ -e "$dir/slow" ] && sleep "$(cat "$dir/slow")"
+    case $flag in
+    -s) capability=CAP_SIDETONE ;;
+    -i) capability=CAP_INACTIVE_TIME ;;
+    -l) capability=CAP_LIGHTS ;;
+    -v) capability=CAP_VOICE_PROMPTS ;;
+    esac
+    if [ -e "$dir/refuse" ]; then
+        result='"status": "failure", "error_message": "'$(cat "$dir/refuse")'"'
+    else
+        result='"status": "success", "value": '$value
+    fi
+    actions=', "actions": [{"capability": "'$capability'", '$result'}]'
+fi
+echo "{\"devices\": $devices$actions}"
+rmdir "$dir/lock"

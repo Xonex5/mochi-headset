@@ -6,25 +6,40 @@
 //! `devices`. The plugin's `battery/Card` override adds them to the battery
 //! card, under the mouse. A headset dropping to `low` shows a notice once,
 //! and again only after it charges.
+//!
+//! It also sets the headset's sidetone, automatic power-off, lights and
+//! voice prompts, those it has, from a control center page and from actions.
+//! Most headsets can't say what theirs are, so the last values that worked
+//! are kept in `$XDG_STATE_HOME/mochi/headset.json`, and set again when the
+//! headset comes back on. Nothing the user didn't choose goes to the headset.
+
+mod controls;
+mod panel;
+#[cfg(test)]
+mod talk;
+mod tool;
 
 use std::collections::{HashMap, HashSet};
-use std::process::Stdio;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::time::Duration;
 
 use mochi_sdk::{ActivitySpec, ModuleCommand, ModuleCtx, ModuleEvent, Priority, Value, json};
 use serde::Deserialize;
-use tokio::process::Command;
-use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+
+use controls::{Saved, state_file};
+use panel::Panel;
+use tool::Output;
 
 /// How long a notice stays, as the battery module's.
 const NOTICE: Duration = Duration::from_millis(3000);
-/// How long `headsetcontrol` may take before it counts as no answer.
-const TIMEOUT: Duration = Duration::from_secs(10);
 /// How far over `low` a headset climbs before it can be low again, as the
 /// battery module does for its devices.
 const RECOVERED: u32 = 5;
 /// How many failed readings in a row a headset keeps its last level
-/// through, before it leaves the card.
+/// through, before it leaves the card, and its controls the page.
 const KEPT_THROUGH: u32 = 2;
 /// How often to look again while `headsetcontrol` isn't installed or finds
 /// no headset: plugging one in is rare, and `refresh` reads at once.
@@ -37,6 +52,8 @@ struct Settings {
     interval: u64,
     /// Percent at which a notice says the headset is low; 0 turns it off.
     low: u32,
+    /// Set the saved values again when a headset comes back on.
+    reapply: bool,
 }
 
 impl Default for Settings {
@@ -44,6 +61,7 @@ impl Default for Settings {
         Self {
             interval: 30,
             low: 15,
+            reapply: true,
         }
     }
 }
@@ -68,77 +86,155 @@ impl Headset {
 }
 
 fn main() -> std::process::ExitCode {
-    mochi_sdk::run(run)
+    mochi_sdk::run(|ctx| run(ctx, "headsetcontrol".into(), state_file()))
 }
 
-async fn run(mut ctx: ModuleCtx) -> Result<(), mochi_sdk::Error> {
+/// The run of `headsetcontrol` going on now.
+type Job = Pin<Box<dyn Future<Output = Done>>>;
+
+/// What it was for, with what it gave.
+enum Done {
+    Read(Output),
+    Wrote(Result<(), String>),
+}
+
+/// The plugin, with the `headsetcontrol` to run and the file to keep the
+/// values in.
+///
+/// This loop is the only one that starts `headsetcontrol`, and waits for it
+/// to end before starting another: they'd share the USB device. Settings go
+/// before readings.
+async fn run(
+    mut ctx: ModuleCtx,
+    program: OsString,
+    state_file: PathBuf,
+) -> Result<(), mochi_sdk::Error> {
     let settings: Settings = ctx.settings()?;
     if settings.low > 100 {
         return Err(format!("low = {} is over 100%", settings.low).into());
     }
     let interval = Duration::from_secs(settings.interval.max(5));
 
-    let (sender, mut readings) = mpsc::unbounded_channel();
-    // How many times `refresh` was asked: each reading says how many it
-    // answers, and those commands get their reply once it's published.
-    let (refresh, refreshes) = watch::channel(0u64);
-    tokio::spawn(poll(sender, interval, refreshes));
-    let mut waiting: Vec<(u64, ModuleCommand)> = Vec::new();
+    let mut job: Option<Job> = None;
+    let mut next_read = Instant::now();
+    // Commands that wait for a reading: `refresh`, and those for a headset
+    // that wasn't on in the last one. The reading under way answers those in
+    // `answering`; those in `asked` came after it started, and take the next.
+    let mut asked: Vec<ModuleCommand> = Vec::new();
+    let mut answering: Vec<ModuleCommand> = Vec::new();
+    let mut missing = false;
 
     let mut headsets: Vec<Headset> = Vec::new();
     let mut hold = Hold::default();
     let mut warnings = Warnings::default();
+    let mut panel = Panel::new(Saved::load(state_file));
     // The devices the battery module lists from UPower, by lowercased name.
     // It sends its own notice for those.
     let mut upower: HashSet<String> = HashSet::new();
     // Nothing yet: the card shows UPower's devices alone until the first
     // reading.
-    ctx.publish_state(state(&headsets, settings.low));
+    let mut published = state(&headsets, settings.low, &panel);
+    ctx.publish_state(published.clone());
 
     loop {
+        if job.is_none() {
+            if let Some(write) = panel.start() {
+                let run = tool::write(
+                    program.clone(),
+                    write.id.clone(),
+                    write.control,
+                    write.value,
+                    write.has_battery,
+                );
+                job = Some(Box::pin(async { Done::Wrote(run.await) }));
+            } else if !asked.is_empty() || Instant::now() >= next_read {
+                answering.append(&mut asked);
+                let run = tool::read(program.clone());
+                job = Some(Box::pin(async { Done::Read(run.await) }));
+            }
+        }
+        // `refresh` commands to answer once the new state is published.
+        let mut refreshed: Vec<ModuleCommand> = Vec::new();
         tokio::select! {
             event = ctx.next_event() => match event {
                 // mochid closed the connection: time to go.
                 None => return Ok(()),
                 Some(ModuleEvent::Command(command)) => match command.action.as_str() {
                     "status" => command.answer(Ok(status(&headsets))),
-                    "refresh" => {
-                        refresh.send_modify(|asked| *asked += 1);
-                        waiting.push((*refresh.borrow(), command));
-                    }
-                    _ => command.reply(Err("no such action".into())),
+                    "refresh" => asked.push(command),
+                    _ => asked.extend(panel.command(command, false)),
                 },
                 Some(ModuleEvent::State { module, state }) if module == "battery" => {
                     upower = names(&state);
                 }
                 Some(_) => {}
             },
-            Some((answers, output)) = readings.recv() => {
-                let reading = match output {
-                    Output::Printed(output) => parse(&output, &headsets),
-                    Output::Missing => Some(Reading::default()),
-                    Output::Failed => None,
-                };
-                let reading = hold.apply(&headsets, reading);
-                for headset in warnings.apply(&reading, settings.low) {
-                    if !upower.contains(&headset.name.to_lowercase()) {
-                        notify(&ctx, headset);
+            () = tokio::time::sleep_until(next_read), if job.is_none() => {}
+            done = finished(&mut job) => match done {
+                Done::Wrote(result) => {
+                    // The headset may be off: a reading tells.
+                    if result.is_err() {
+                        next_read = Instant::now();
                     }
+                    panel.wrote(result);
                 }
-                if reading != headsets {
-                    headsets = reading;
-                    ctx.publish_state(state(&headsets, settings.low));
-                }
-                // A `refresh` asked before this reading started has its
-                // answer now, so a `status` after it prints the new level.
-                let (done, rest) = waiting.drain(..).partition(|(asked, _)| *asked <= answers);
-                waiting = rest;
-                for (_, command) in done {
-                    command.reply(Ok(()));
+                Done::Read(output) => {
+                    let wait = if output.idle() { interval.max(IDLE) } else { interval };
+                    next_read = Instant::now() + wait;
+                    // Said once, not on every reading.
+                    let was_missing =
+                        std::mem::replace(&mut missing, matches!(output, Output::Missing));
+                    if missing && !was_missing {
+                        eprintln!(
+                            "headsetcontrol isn't installed: looking for it again every {} minutes",
+                            IDLE.as_secs() / 60
+                        );
+                    }
+                    let (reading, devices) = match &output {
+                        Output::Printed(json) => (parse(json, &headsets), controls::parse(json)),
+                        Output::Missing => (Some(Reading::default()), Some(Vec::new())),
+                        Output::Failed(_) => (None, None),
+                    };
+                    headsets = hold.apply(&headsets, reading);
+                    for headset in warnings.apply(&headsets, settings.low) {
+                        if !upower.contains(&headset.name.to_lowercase()) {
+                            notify(&ctx, headset);
+                        }
+                    }
+                    let back = panel.devices.apply(devices);
+                    // Before the saved values: a new one replaces its saved one.
+                    for command in answering.drain(..) {
+                        if command.action == "refresh" {
+                            refreshed.push(command);
+                        } else {
+                            panel.command(command, true);
+                        }
+                    }
+                    for id in back {
+                        panel.came_back(&id, settings.reapply);
+                    }
                 }
             }
         }
+        let now = state(&headsets, settings.low, &panel);
+        if now != published {
+            published = now;
+            ctx.publish_state(published.clone());
+        }
+        for command in refreshed {
+            command.reply(Ok(()));
+        }
     }
+}
+
+/// Waits for the run under way, and forever without one.
+async fn finished(job: &mut Option<Job>) -> Done {
+    let done = match job {
+        Some(running) => running.await,
+        None => std::future::pending().await,
+    };
+    *job = None;
+    done
 }
 
 /// The lowercased names of the devices in the battery module's state.
@@ -150,95 +246,6 @@ fn names(state: &Value) -> HashSet<String> {
         .filter_map(|device| device["name"].as_str())
         .map(str::to_lowercase)
         .collect()
-}
-
-/// What one run of `headsetcontrol` gave.
-#[derive(Debug)]
-enum Output {
-    /// What it printed. It exits with an error when no headset is plugged
-    /// in, and prints the JSON all the same.
-    Printed(Vec<u8>),
-    /// It isn't installed.
-    Missing,
-    /// It couldn't run, or gave no answer in time.
-    Failed,
-}
-
-impl Output {
-    /// Nothing to watch: no `headsetcontrol`, or it found no headset.
-    fn idle(&self) -> bool {
-        match self {
-            Self::Missing => true,
-            Self::Printed(output) => serde_json::from_slice::<Value>(output)
-                .ok()
-                .and_then(|json| json["devices"].as_array().map(Vec::is_empty))
-                .unwrap_or(false),
-            Self::Failed => false,
-        }
-    }
-}
-
-/// Runs `headsetcontrol` every `interval`, or at once when `refreshes`
-/// counts one more, and sends what it printed until nobody listens. Each
-/// output comes with the count of refreshes asked before it started. While
-/// `headsetcontrol` isn't installed or finds no headset, it runs every
-/// `IDLE` instead.
-async fn poll(
-    sender: mpsc::UnboundedSender<(u64, Output)>,
-    interval: Duration,
-    mut refreshes: watch::Receiver<u64>,
-) {
-    let mut missing = false;
-    loop {
-        let answers = *refreshes.borrow_and_update();
-        let output = read().await;
-        // Said once, not on every poll.
-        let was_missing = std::mem::replace(&mut missing, matches!(output, Output::Missing));
-        if missing && !was_missing {
-            eprintln!(
-                "headsetcontrol isn't installed: looking for it again every {} minutes",
-                IDLE.as_secs() / 60
-            );
-        }
-        let wait = if output.idle() {
-            interval.max(IDLE)
-        } else {
-            interval
-        };
-        if sender.send((answers, output)).is_err() {
-            return;
-        }
-        tokio::select! {
-            () = tokio::time::sleep(wait) => {}
-            asked = refreshes.changed() => {
-                if asked.is_err() {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// Runs `headsetcontrol -b -o json`.
-async fn read() -> Output {
-    let child = Command::new("headsetcontrol")
-        .args(["-b", "-o", "json"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(TIMEOUT, child).await {
-        Ok(Ok(output)) => Output::Printed(output.stdout),
-        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Output::Missing,
-        Ok(Err(error)) => {
-            eprintln!("headsetcontrol: {error}");
-            Output::Failed
-        }
-        Err(_) => {
-            eprintln!("headsetcontrol gave no answer in {} s", TIMEOUT.as_secs());
-            Output::Failed
-        }
-    }
 }
 
 /// What one reading of `headsetcontrol` says about the headsets.
@@ -287,13 +294,9 @@ fn parse(output: &[u8], previous: &[Headset]) -> Option<Reading> {
                 continue;
             }
         };
-        let name = [text("product"), text("device")]
-            .into_iter()
-            .find(|name| !name.is_empty())
-            .unwrap_or_else(|| "Headset".to_owned());
         reading.headsets.push(Headset {
             id,
-            name,
+            name: name(device),
             level,
             charging,
             minutes_left: battery["time_to_empty_min"]
@@ -302,6 +305,17 @@ fn parse(output: &[u8], previous: &[Headset]) -> Option<Reading> {
         });
     }
     Some(reading)
+}
+
+/// What to call a headset in `headsetcontrol`'s JSON.
+fn name(device: &Value) -> String {
+    ["product", "device"]
+        .iter()
+        .filter_map(|key| device[*key].as_str())
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+        .unwrap_or("Headset")
+        .to_owned()
 }
 
 /// Keeps a headset's last level through up to `KEPT_THROUGH` failed
@@ -348,10 +362,15 @@ impl Hold {
     }
 }
 
-/// The plugin's state: its headsets, each shaped like an entry of the
-/// battery module's `devices`, so the card draws them the same way.
-fn state(headsets: &[Headset], low: u32) -> Value {
+/// The plugin's state. `devices` are the headsets with a battery, each
+/// shaped like an entry of the battery module's `devices`, so the card draws
+/// them the same way. `headsets` are those with something to set; without
+/// any, `available` is false and the control center leaves the page out.
+fn state(headsets: &[Headset], low: u32, panel: &Panel) -> Value {
+    let settable = panel.state();
     json!({
+        "available": !settable.is_empty(),
+        "headsets": settable,
         "devices": headsets
             .iter()
             .map(|headset| json!({
@@ -496,7 +515,8 @@ mod tests {
                 minutes_left: Some(234),
             }]
         );
-        let state = state(&headsets, 15);
+        let state = state(&headsets, 15, &Panel::new(Saved::default()));
+        assert_eq!(state["available"], false);
         assert_eq!(state["devices"][0]["icon"], "headset_mic");
         assert_eq!(state["devices"][0]["low"], false);
         assert_eq!(state["devices"][0]["left"], "3 h 54 min");
@@ -521,17 +541,6 @@ mod tests {
         let now = read(&unknown, &before);
         assert_eq!(now[0].level, 26);
         assert!(now[0].charging);
-    }
-
-    #[test]
-    fn idles_without_headsetcontrol_or_a_headset() {
-        assert!(Output::Missing.idle());
-        assert!(Output::Printed(br#"{"devices": []}"#.to_vec()).idle());
-        let off = PRO_X.replace("BATTERY_AVAILABLE", "BATTERY_UNAVAILABLE");
-        assert!(!Output::Printed(off.into_bytes()).idle());
-        assert!(!Output::Printed(PRO_X.as_bytes().to_vec()).idle());
-        assert!(!Output::Printed(Vec::new()).idle());
-        assert!(!Output::Failed.idle());
     }
 
     #[test]

@@ -1,5 +1,6 @@
-# Headset battery: the battery of a USB headset that headsetcontrol knows,
-# like a Logitech PRO X Wireless, on the battery card next to the mouse.
+# Headset: the battery of a USB headset that headsetcontrol knows, like a
+# Logitech PRO X Wireless, on the battery card next to the mouse, and its
+# sidetone and automatic power-off on a control center page.
 # Needs headsetcontrol installed and the battery module enabled.
 [module.headset]
 # How often to ask headsetcontrol for the level, in seconds.
@@ -7,3 +8,7 @@
 # A notice when the headset drops to this level, once until it charges.
 # 0 turns it off.
 # low = 15
+# Set the sidetone and the other values you picked in Mochi again when the
+# headset is turned on or plugged in, and when Mochi starts: some headsets
+# forget them when they turn off. Values you never picked are left alone.
+# reapply = true
