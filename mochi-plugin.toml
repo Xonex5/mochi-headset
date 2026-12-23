@@ -64,6 +64,15 @@ args = [
     { name = "headset", description = "Which headset, by id like 046d:0aba or a part of its name; needed when several are on", optional = true, rest = true },
 ]
 
+[[contributions]]
+target = "control-center"
+kind = "page"
+id = "page"
+view = "Page"
+title = "Headset"
+icon = "headset_mic"
+order = 21
+
 [settings.interval]
 min = 5
 max = 600
