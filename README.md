@@ -72,7 +72,7 @@ their names in its output. Chatmix isn't either: it can only be read.
 
    ```toml
    [plugins.headset]
-   source = "path:plugins/headset"
+   source = "git:github.com/Xonex5/mochi-headset"
    ```
 
 3. `mochi plugins install headset --yes` builds it.
