@@ -23,20 +23,11 @@ impl Write {
     }
 }
 
-/// How the tries to set one control went, for the page.
-#[derive(Debug, Default)]
-struct Tries {
-    /// How many ended. The slider lets go of the pointer's value when this
-    /// changes, whether it worked or not.
-    count: u64,
-    /// Why the last one failed.
-    error: Option<String>,
-}
-
 pub struct Panel {
     pub devices: Devices,
     saved: Saved,
-    tries: HashMap<(String, Control), Tries>,
+    /// Why the last try to set a control failed, for the page.
+    failed: HashMap<(String, Control), String>,
     /// Waiting for `headsetcontrol` to be free, at most one for each
     /// headset's control: a newer value takes the older one's place.
     queue: VecDeque<Write>,
@@ -49,7 +40,7 @@ impl Panel {
         Self {
             devices: Devices::default(),
             saved,
-            tries: HashMap::new(),
+            failed: HashMap::new(),
             queue: VecDeque::new(),
             writing: None,
         }
@@ -123,9 +114,7 @@ impl Panel {
 
     /// Queues `write` in place of an older one for the same control.
     fn push(&mut self, write: Write) {
-        if let Some(tries) = self.tries.get_mut(&(write.id.clone(), write.control)) {
-            tries.error = None;
-        }
+        self.failed.remove(&(write.id.clone(), write.control));
         let older = self
             .queue
             .iter_mut()
@@ -144,11 +133,7 @@ impl Panel {
     /// `reapply` its saved values go to it again. A value being set right
     /// now is newer than the saved one.
     pub fn came_back(&mut self, id: &str, reapply: bool) {
-        for ((of, _), tries) in &mut self.tries {
-            if of == id {
-                tries.error = None;
-            }
-        }
+        self.failed.retain(|(of, _), _| of != id);
         if !reapply {
             return;
         }
@@ -194,9 +179,11 @@ impl Panel {
                 write.id
             );
         }
-        let tries = self.tries.entry((write.id, write.control)).or_default();
-        tries.count += 1;
-        tries.error = result.as_ref().err().cloned();
+        let control = (write.id, write.control);
+        match &result {
+            Ok(()) => self.failed.remove(&control),
+            Err(problem) => self.failed.insert(control, problem.clone()),
+        };
         if let Some(command) = write.command {
             command.reply(result);
         }
@@ -221,12 +208,10 @@ impl Panel {
             .map(|device| {
                 let mut entry = json!({ "id": device.id, "name": device.name });
                 for control in &device.controls {
-                    let tries = self.tries.get(&(device.id.clone(), *control));
                     entry[control.key()] = json!({
                         "value": self.saved.get(&device.id, *control),
                         "wanted": self.wanted(&device.id, *control),
-                        "error": tries.and_then(|tries| tries.error.as_deref()),
-                        "tries": tries.map_or(0, |tries| tries.count),
+                        "error": self.failed.get(&(device.id.clone(), *control)),
                     });
                 }
                 entry

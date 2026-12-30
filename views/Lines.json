@@ -1,0 +1,68 @@
+{
+  "root": {
+    "type": "column",
+    "width": "fill",
+    "gap": "tiny",
+    "align": "stretch",
+    "children": [
+      {
+        "type": "row",
+        "for": "=payload",
+        "key": "=item.id",
+        "height": 21,
+        "gap": "small",
+        "children": [
+          {
+            "type": "row",
+            "width": 19.5,
+            "justify": "center",
+            "children": [
+              {
+                "type": "symbol",
+                "if": "=!item.more",
+                "name": "=item.icon || (item.charging ? 'battery_android_frame_bolt' : item.level > 92 ? 'battery_android_frame_full' : format('battery_android_frame_{}', max(1, round(item.level / 100 * 7))))",
+                "size": 15,
+                "color": "=item.low ? 'danger' : 'muted'"
+              }
+            ]
+          },
+          {
+            "type": "scroll",
+            "horizontal": true,
+            "grow": true,
+            "height": 21,
+            "children": [
+              {
+                "type": "row",
+                "height": 21,
+                "children": [
+                  {
+                    "type": "text",
+                    "text": "=item.name",
+                    "size": "caption",
+                    "color": "=item.more ? 'muted' : 'foreground'"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "row",
+            "if": "=!item.more",
+            "children": [
+              {"type": "symbol", "if": "=item.charging", "name": "bolt", "size": 11, "color": "accent"},
+              {"type": "row", "if": "=item.charging", "width": 2},
+              {
+                "type": "text",
+                "text": "=format('{}%', item.level)",
+                "size": "caption",
+                "weight": "label",
+                "color": "=item.low ? 'danger' : 'muted'"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

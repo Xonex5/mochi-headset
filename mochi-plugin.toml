@@ -1,12 +1,12 @@
 # The headset's battery, from headsetcontrol, on the battery card next to the
-# mouse and the other devices UPower knows. Needs the battery module enabled:
-# the card is its own, with the headset added. The headset's sidetone,
-# automatic power-off, lights and voice prompts have a control center page.
+# mouse and the other devices UPower knows. The card is the battery module's
+# own, with the headset added. The headset's sidetone, automatic power-off,
+# lights and voice prompts have a control center page.
 
 [plugin]
 id = "headset"
 name = "Headset"
-version = "0.2.0"
+version = "0.3.0"
 description = "A USB headset's battery on the battery card, and its sidetone and automatic power-off, through headsetcontrol"
 api = 1
 
@@ -20,8 +20,8 @@ needs = ["headsetcontrol"]
 overrides = ["battery/Card"]
 
 [uses]
-# The battery module already says when a device UPower knows gets low:
-# no second notice for a headset it lists too.
+# The devices UPower knows, for the card's lines. The battery module already
+# says when one of them gets low: no second notice for a headset it lists too.
 state = ["battery"]
 
 [[actions]]
@@ -63,6 +63,19 @@ args = [
     { name = "state", kind = "bool", description = "on or off", optional = true },
     { name = "headset", description = "Which headset, by id like 046d:0aba or a part of its name; needed when several are on", optional = true, rest = true },
 ]
+
+# The headset's own card, while there is no battery card: the battery module
+# is off, or has nothing to show. A view can't read the headset's state to
+# decide whether it hides, so the battery card can't stay for it.
+[[contributions]]
+target = "control-center"
+kind = "card"
+id = "battery"
+view = "Card"
+title = "Headset"
+icon = "headset_mic"
+order = 17
+options = { span = 1 }
 
 [[contributions]]
 target = "control-center"

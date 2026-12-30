@@ -1,7 +1,8 @@
 # Headset: the battery of a USB headset that headsetcontrol knows, like a
 # Logitech PRO X Wireless, on the battery card next to the mouse, and its
 # sidetone and automatic power-off on a control center page.
-# Needs headsetcontrol installed and the battery module enabled.
+# Needs headsetcontrol installed. Without the battery module, the headset has
+# a card of its own.
 [module.headset]
 # How often to ask headsetcontrol for the level, in seconds.
 # interval = 30

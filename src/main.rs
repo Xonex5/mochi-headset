@@ -4,8 +4,8 @@
 //! The backend asks `headsetcontrol -b -o json` on a timer and publishes the
 //! headsets it reports as `devices`, shaped like the battery module's own
 //! `devices`. The plugin's `battery/Card` override adds them to the battery
-//! card, under the mouse. A headset dropping to `low` shows a notice once,
-//! and again only after it charges.
+//! card, under the mouse, from `lines`. A headset dropping to `low` shows a
+//! notice once, and again only after it charges.
 //!
 //! It also sets the headset's sidetone, automatic power-off, lights and
 //! voice prompts, those it has, from a control center page and from actions.
@@ -13,6 +13,7 @@
 //! are kept in `$XDG_STATE_HOME/mochi/headset.json`, and set again when the
 //! headset comes back on. Nothing the user didn't choose goes to the headset.
 
+mod card;
 mod controls;
 mod panel;
 #[cfg(test)]
@@ -29,6 +30,7 @@ use mochi_sdk::{ActivitySpec, ModuleCommand, ModuleCtx, ModuleEvent, Priority, V
 use serde::Deserialize;
 use tokio::time::Instant;
 
+use card::{Battery, Line};
 use controls::{Saved, state_file};
 use panel::Panel;
 use tool::Output;
@@ -128,12 +130,12 @@ async fn run(
     let mut hold = Hold::default();
     let mut warnings = Warnings::default();
     let mut panel = Panel::new(Saved::load(state_file));
-    // The devices the battery module lists from UPower, by lowercased name.
-    // It sends its own notice for those.
-    let mut upower: HashSet<String> = HashSet::new();
+    // What the battery module has from UPower. It sends its own notice for
+    // the devices it lists.
+    let mut battery = Battery::default();
     // Nothing yet: the card shows UPower's devices alone until the first
     // reading.
-    let mut published = state(&headsets, settings.low, &panel);
+    let mut published = state(&headsets, settings.low, &panel, &battery);
     ctx.publish_state(published.clone());
 
     loop {
@@ -165,7 +167,7 @@ async fn run(
                     _ => asked.extend(panel.command(command, false)),
                 },
                 Some(ModuleEvent::State { module, state }) if module == "battery" => {
-                    upower = names(&state);
+                    battery = Battery::read(&state);
                 }
                 Some(_) => {}
             },
@@ -197,7 +199,7 @@ async fn run(
                     };
                     headsets = hold.apply(&headsets, reading);
                     for headset in warnings.apply(&headsets, settings.low) {
-                        if !upower.contains(&headset.name.to_lowercase()) {
+                        if !battery.lists(&headset.name) {
                             notify(&ctx, headset);
                         }
                     }
@@ -216,7 +218,7 @@ async fn run(
                 }
             }
         }
-        let now = state(&headsets, settings.low, &panel);
+        let now = state(&headsets, settings.low, &panel, &battery);
         if now != published {
             published = now;
             ctx.publish_state(published.clone());
@@ -235,17 +237,6 @@ async fn finished(job: &mut Option<Job>) -> Done {
     };
     *job = None;
     done
-}
-
-/// The lowercased names of the devices in the battery module's state.
-fn names(state: &Value) -> HashSet<String> {
-    state["devices"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|device| device["name"].as_str())
-        .map(str::to_lowercase)
-        .collect()
 }
 
 /// What one reading of `headsetcontrol` says about the headsets.
@@ -363,12 +354,27 @@ impl Hold {
 }
 
 /// The plugin's state. `devices` are the headsets with a battery, each
-/// shaped like an entry of the battery module's `devices`, so the card draws
-/// them the same way. `headsets` are those with something to set; without
-/// any, `available` is false and the control center leaves the page out.
-fn state(headsets: &[Headset], low: u32, panel: &Panel) -> Value {
+/// shaped like an entry of the battery module's `devices`. `lines` are what
+/// the battery card lists, headsets included, and `alone` says that the
+/// headsets need their own card. `headsets` are those with something to set;
+/// without any, `available` is false and the control center leaves the page
+/// out.
+fn state(headsets: &[Headset], low: u32, panel: &Panel, battery: &Battery) -> Value {
     let settable = panel.state();
+    let lines = headsets
+        .iter()
+        .map(|headset| Line {
+            id: headset.id.clone(),
+            name: headset.name.clone(),
+            icon: "headset_mic".into(),
+            level: f64::from(headset.level),
+            charging: headset.charging,
+            low: headset.low(low),
+        })
+        .collect();
     json!({
+        "lines": card::lines(battery, lines),
+        "alone": card::alone(battery, headsets.len()),
         "available": !settable.is_empty(),
         "headsets": settable,
         "devices": headsets
@@ -515,7 +521,8 @@ mod tests {
                 minutes_left: Some(234),
             }]
         );
-        let state = state(&headsets, 15, &Panel::new(Saved::default()));
+        let panel = Panel::new(Saved::default());
+        let state = state(&headsets, 15, &panel, &Battery::default());
         assert_eq!(state["available"], false);
         assert_eq!(state["devices"][0]["icon"], "headset_mic");
         assert_eq!(state["devices"][0]["low"], false);

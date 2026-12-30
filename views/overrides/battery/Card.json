@@ -1,0 +1,110 @@
+{
+  "hidden": "=!payload.present && !len(payload.devices)",
+  "root": {
+    "type": "column",
+    "width": "fill",
+    "gap": "tiny",
+    "align": "stretch",
+    "children": [
+      {
+        "type": "row",
+        "if": "=payload.present",
+        "height": "row",
+        "children": [
+          {
+            "type": "row",
+            "if": "=!payload.charging",
+            "width": 36,
+            "height": 21,
+            "border": "=payload.critical ? 'danger' : payload.low ? 'accent' : 'foreground'",
+            "radius": "small",
+            "children": [
+              {"type": "row", "width": 2},
+              {
+                "type": "row",
+                "width": "=min(payload.level, 100) * 0.3",
+                "height": 15,
+                "background": "=payload.critical ? 'danger' : payload.low ? 'accent' : 'foreground'"
+              }
+            ]
+          },
+          {
+            "type": "row",
+            "if": "=payload.charging",
+            "width": 36,
+            "height": 21,
+            "border": "foreground",
+            "radius": "small",
+            "justify": "center",
+            "children": [{"type": "symbol", "name": "bolt"}]
+          },
+          {"type": "row", "width": 1},
+          {
+            "type": "row",
+            "width": 2,
+            "height": 8,
+            "background": "=payload.critical ? 'danger' : payload.low ? 'accent' : 'foreground'",
+            "radius": "full"
+          },
+          {"type": "spacer", "size": "medium"},
+          {
+            "type": "column",
+            "grow": true,
+            "align": "stretch",
+            "children": [
+              {
+                "type": "rolling-text",
+                "text": "=format('{}%', payload.level)",
+                "size": "title",
+                "weight": "title",
+                "color": "=payload.critical ? 'danger' : payload.low ? 'accent' : 'foreground'"
+              },
+              {
+                "type": "text",
+                "text": "=payload.charging && payload.time && len(state('power').profiles) ? format('Full in {}', payload.time) : payload.state",
+                "size": "caption",
+                "color": "muted"
+              }
+            ]
+          },
+          {
+            "type": "row",
+            "if": "=len(state('power').profiles)",
+            "height": "control",
+            "padding-x": "tiny",
+            "background": "raised",
+            "radius": "full",
+            "children": [
+              {
+                "type": "row",
+                "for": "=state('power').profiles",
+                "key": "=item",
+                "width": 29,
+                "height": 24,
+                "justify": "center",
+                "radius": "full",
+                "background": "=item == state('power').profile ? 'foreground' : 'transparent'",
+                "on-click": {"command": ["power", "profile", "=item"]},
+                "children": [
+                  {
+                    "type": "symbol",
+                    "name": "=item == 'power-saver' ? 'eco' : item == 'balanced' ? 'balance' : item == 'performance' ? 'speed' : 'dot'",
+                    "size": 17,
+                    "color": "=item == state('power').profile ? 'background' : 'muted'"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "view",
+        "if": "=len(state('headset').lines ?? payload.devices)",
+        "module": "headset",
+        "view": "Lines",
+        "payload": "=state('headset').lines ?? payload.devices"
+      }
+    ]
+  }
+}

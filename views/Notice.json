@@ -1,0 +1,3 @@
+{
+  "root": {"type": "view", "module": "battery", "view": "Notice", "payload": "=payload"}
+}

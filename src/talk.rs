@@ -117,6 +117,16 @@ impl Mochid {
         self.asked
     }
 
+    /// The battery module publishes `state`.
+    async fn battery(&mut self, state: Value) {
+        let state = ToPlugin::State {
+            module: "battery".into(),
+            state,
+        };
+        let bytes = encode(&state).unwrap();
+        self.writer.write_all(&bytes).await.unwrap();
+    }
+
     async fn answer(&mut self, asked: u64) -> Answer {
         loop {
             if let FromPlugin::Reply { id, output, error } = self.next().await
@@ -214,7 +224,7 @@ async fn the_newest_value_wins_and_a_failure_goes_back() {
             mochid.ask("refresh", json!({})).await.unwrap();
             let sidetone = &mochid.state["headsets"][0]["sidetone"];
             let expected = json!({
-                "value": 30, "wanted": null, "error": "Could not open device", "tries": 3
+                "value": 30, "wanted": null, "error": "Could not open device"
             });
             assert_eq!(sidetone, &expected);
             assert_eq!(desk.saved().unwrap()[PRO_X]["sidetone"], 30);
@@ -247,8 +257,9 @@ async fn sets_the_saved_values_again_when_the_headset_comes_back() {
 
             desk.remove("battery");
             mochid.ask("refresh", json!({})).await.unwrap();
-            mochid.until("/headsets/0/sidetone/tries", json!(1)).await;
-            // Staying on, it isn't set again.
+            // A setting goes before the next reading. Staying on, the
+            // headset isn't set again.
+            mochid.ask("refresh", json!({})).await.unwrap();
             mochid.ask("refresh", json!({})).await.unwrap();
             assert_eq!(desk.set(), ["-s 40"]);
 
@@ -278,6 +289,28 @@ async fn sets_the_saved_values_again_when_the_headset_comes_back() {
             mochid.ask("refresh", json!({})).await.unwrap();
             assert_eq!(desk.set().len(), 3);
             assert_eq!(mochid.state["headsets"][0]["sidetone"]["value"], 50);
+            mochid.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn the_battery_card_lists_the_headset_or_leaves_it_its_own() {
+    let desk = Desk::new("card");
+    LocalSet::new()
+        .run_until(async {
+            let mut mochid = Mochid::start(&desk, json!({})).await;
+            mochid.ask("refresh", json!({})).await.unwrap();
+            assert_eq!(mochid.state["alone"], true);
+            assert_eq!(mochid.state["lines"][0]["icon"], "headset_mic");
+            // A mouse turned on: the headset goes under it, on its card.
+            let mouse = json!({ "id": "/m", "name": "MX Master 3", "icon": "mouse", "level": 40 });
+            mochid
+                .battery(json!({ "present": false, "batteries": [], "devices": [mouse] }))
+                .await;
+            mochid.until("/alone", json!(false)).await;
+            assert_eq!(mochid.state["lines"][0]["name"], "MX Master 3");
+            assert_eq!(mochid.state["lines"][1]["icon"], "headset_mic");
             mochid.stop().await;
         })
         .await;

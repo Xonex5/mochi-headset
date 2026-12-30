@@ -1,0 +1,4 @@
+{
+  "hidden": "=!payload.alone",
+  "root": {"type": "view", "module": "headset", "view": "Lines", "payload": "=payload.lines"}
+}

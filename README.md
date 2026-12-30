@@ -15,10 +15,15 @@ doesn't report its battery to the kernel.
   to two failures in a row. While `headsetcontrol` isn't installed, or finds
   no headset at all, it looks every 5 minutes instead, and says once in the
   journal that the program is missing.
-- `qml/overrides/battery/Card.qml` replaces the battery module's card. It is
-  the builtin `Card.qml` from Mochi 0.4.8, with the headsets from
-  `Daemon.state("headset")` added after UPower's devices. A headset UPower
-  already lists under the same name is not added twice.
+- `views/overrides/battery/Card.json` replaces the battery module's card. It
+  draws what the builtin card of Mochi 0.5.0 draws, with the headsets added
+  after UPower's devices. A headset UPower already lists under the same name
+  is not added twice. The backend picks the lines and publishes them as
+  `lines`.
+- Without a mouse or another device in UPower, on a computer without a
+  battery, Mochi hides the battery card, and the plugin can't stop it. The
+  headset then has a card of its own in the control center. A battery widget
+  on the desktop stays hidden.
 - When the headset drops to `low` (15% by default), the island shows a notice
   once, like the battery module does for a mouse. It shows again only after
   the headset charges or climbs 5% above `low`.
@@ -66,6 +71,9 @@ their names in its output. Chatmix isn't either: it can only be read.
 
 ## Install
 
+The plugin needs Mochi 0.5.0 or newer. The last version for Mochi 0.4.8 is
+commit `935f32d`.
+
 1. `headsetcontrol` must be installed and work without root
    (`headsetcontrol -b` prints the level).
 2. List the plugin in `~/.config/mochi/plugins.toml`:
@@ -104,10 +112,10 @@ real program, so it never touches a headset.
 
 ## Mochi updates
 
-The card override is a copy of the builtin `Card.qml`. After a Mochi update,
-compare it with the new `modules/battery/qml/Card.qml` and carry the
-headset lines (the `devices` property and its two uses) over if the builtin
-changed. `Cargo.toml` builds against the SDK of Mochi 0.4.8
-(`mochi-sdk`, tag `v0.4.8` of DavidutzDev/mochi): bump the tag to the
+The card override follows the builtin card, `modules/battery/ui/src/card.rs`
+in Mochi. After a Mochi update, compare it with the new one: what it draws is
+in `views/overrides/battery/Card.json` and `views/Lines.json`, and which lines
+it lists in `src/card.rs`. `Cargo.toml` builds against the SDK of Mochi 0.5.0
+(`mochi-sdk`, tag `v0.5.0` of DavidutzDev/mochi): bump the tag to the
 installed release, then run `cargo update -p mochi-sdk`, since the build
 uses `--locked`.

@@ -1,0 +1,210 @@
+{
+  "local": {"drag": null},
+  "root": {
+    "type": "column",
+    "width": "fill",
+    "gap": "huge",
+    "align": "stretch",
+    "children": [
+      {
+        "type": "row",
+        "if": "=!len(payload.headsets)",
+        "height": "tile",
+        "justify": "center",
+        "children": [
+          {"type": "text", "text": "No headset with settings is on", "color": "muted"}
+        ]
+      },
+      {
+        "type": "column",
+        "for": "=payload.headsets",
+        "as": "headset",
+        "key": "=headset.id",
+        "gap": "medium",
+        "align": "stretch",
+        "children": [
+          {
+            "type": "row",
+            "height": "control",
+            "gap": "small",
+            "children": [
+              {"type": "symbol", "name": "headset_mic", "size": 19},
+              {"type": "text", "text": "=headset.name", "size": "title", "weight": "title"}
+            ]
+          },
+          {
+            "type": "column",
+            "if": "=headset.sidetone != null",
+            "gap": "tiny",
+            "align": "stretch",
+            "children": [
+              {
+                "type": "row",
+                "gap": "medium",
+                "children": [
+                  {"type": "text", "text": "Sidetone", "weight": "label"},
+                  {
+                    "type": "text",
+                    "text": "=headset.sidetone.error ?? 'Your own voice. Some headsets play it only while an app uses the microphone'",
+                    "size": "caption",
+                    "color": "=headset.sidetone.error ? 'danger' : 'muted'",
+                    "wrap": true,
+                    "grow": true
+                  },
+                  {
+                    "type": "text",
+                    "if": "=local.drag[0] == headset.id",
+                    "text": "=round(local.drag[1] * 128) || 'Off'",
+                    "size": "caption",
+                    "weight": "label",
+                    "color": "muted"
+                  },
+                  {
+                    "type": "text",
+                    "if": "=local.drag[0] != headset.id",
+                    "text": "=(headset.sidetone.wanted ?? headset.sidetone.value ?? 'Not set') || 'Off'",
+                    "size": "caption",
+                    "weight": "label",
+                    "color": "muted"
+                  }
+                ]
+              },
+              {
+                "type": "slider",
+                "icon": "hearing",
+                "value": "=(headset.sidetone.wanted ?? headset.sidetone.value ?? 0) / 128",
+                "on-change": {"set": "drag", "value": "=[headset.id, value]"},
+                "on-release": [
+                  {"command": ["headset", "sidetone", "=round(value * 128)", "=headset.id"]},
+                  {"set": "drag", "value": null}
+                ]
+              }
+            ]
+          },
+          {
+            "type": "column",
+            "if": "=headset.auto_off != null",
+            "gap": "tiny",
+            "align": "stretch",
+            "children": [
+              {
+                "type": "row",
+                "gap": "medium",
+                "children": [
+                  {"type": "text", "text": "Turn off when unused", "weight": "label"},
+                  {
+                    "type": "text",
+                    "text": "=headset.auto_off.error",
+                    "size": "caption",
+                    "color": "danger",
+                    "wrap": true,
+                    "grow": true
+                  },
+                  {
+                    "type": "text",
+                    "text": "=(headset.auto_off.wanted ?? headset.auto_off.value) == null ? 'Not set' : (headset.auto_off.wanted ?? headset.auto_off.value) == 0 ? 'Never' : format('{} min', headset.auto_off.wanted ?? headset.auto_off.value)",
+                    "size": "caption",
+                    "weight": "label",
+                    "color": "muted"
+                  }
+                ]
+              },
+              {
+                "type": "segmented",
+                "value": "=headset.auto_off.wanted ?? headset.auto_off.value",
+                "options": [
+                  {"value": "0", "label": "Never"},
+                  {"value": "5", "label": "5 min"},
+                  {"value": "10", "label": "10 min"},
+                  {"value": "15", "label": "15 min"},
+                  {"value": "30", "label": "30 min"},
+                  {"value": "60", "label": "60 min"},
+                  {"value": "90", "label": "90 min"}
+                ],
+                "on-change": {"command": ["headset", "auto-off", "=value", "=headset.id"]}
+              }
+            ]
+          },
+          {
+            "type": "column",
+            "if": "=headset.lights != null",
+            "gap": "tiny",
+            "align": "stretch",
+            "children": [
+              {
+                "type": "row",
+                "gap": "medium",
+                "children": [
+                  {"type": "text", "text": "Lights", "weight": "label"},
+                  {
+                    "type": "text",
+                    "text": "=headset.lights.error",
+                    "size": "caption",
+                    "color": "danger",
+                    "wrap": true,
+                    "grow": true
+                  },
+                  {
+                    "type": "text",
+                    "text": "=(headset.lights.wanted ?? headset.lights.value) == null ? 'Not set' : (headset.lights.wanted ?? headset.lights.value) == 0 ? 'Off' : 'On'",
+                    "size": "caption",
+                    "weight": "label",
+                    "color": "muted"
+                  }
+                ]
+              },
+              {
+                "type": "segmented",
+                "value": "=headset.lights.wanted ?? headset.lights.value",
+                "options": [
+                  {"value": "0", "label": "Off"},
+                  {"value": "1", "label": "On"}
+                ],
+                "on-change": {"command": ["headset", "lights", "=value == '1' ? 'on' : 'off'", "=headset.id"]}
+              }
+            ]
+          },
+          {
+            "type": "column",
+            "if": "=headset.voice_prompts != null",
+            "gap": "tiny",
+            "align": "stretch",
+            "children": [
+              {
+                "type": "row",
+                "gap": "medium",
+                "children": [
+                  {"type": "text", "text": "Voice prompts", "weight": "label"},
+                  {
+                    "type": "text",
+                    "text": "=headset.voice_prompts.error",
+                    "size": "caption",
+                    "color": "danger",
+                    "wrap": true,
+                    "grow": true
+                  },
+                  {
+                    "type": "text",
+                    "text": "=(headset.voice_prompts.wanted ?? headset.voice_prompts.value) == null ? 'Not set' : (headset.voice_prompts.wanted ?? headset.voice_prompts.value) == 0 ? 'Off' : 'On'",
+                    "size": "caption",
+                    "weight": "label",
+                    "color": "muted"
+                  }
+                ]
+              },
+              {
+                "type": "segmented",
+                "value": "=headset.voice_prompts.wanted ?? headset.voice_prompts.value",
+                "options": [
+                  {"value": "0", "label": "Off"},
+                  {"value": "1", "label": "On"}
+                ],
+                "on-change": {"command": ["headset", "voice-prompts", "=value == '1' ? 'on' : 'off'", "=headset.id"]}
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
